@@ -19,14 +19,14 @@
 <body>
   <div class="card">
     <h2>🔐 Расшифровка JWE (локально в браузере)</h2>
-    <p class="note">Данные никуда не отправляются. Расшифровка происходит прямо на вашем устройстве.</p>
+    <p class="note">Поддерживает ключи PKCS#1 (RSA PRIVATE KEY) и PKCS#8 (PRIVATE KEY). Данные никуда не отправляются.</p>
 
     <label for="jwe">1. Вставьте JWE токен:</label>
     <textarea id="jwe" placeholder="eyJraWQiOi..."></textarea>
 
     <label for="key">2. Вставьте Private Key (PEM) или загрузите файл:</label>
     <input type="file" id="fileInput" style="margin-bottom: 8px;">
-    <textarea id="key" placeholder="-----BEGIN PRIVATE KEY-----&#10;...&#10;-----END PRIVATE KEY-----"></textarea>
+    <textarea id="key" placeholder="-----BEGIN RSA PRIVATE KEY-----&#10;...&#10;-----END RSA PRIVATE KEY-----"></textarea>
 
     <button onclick="decryptJWE()">Расшифровать</button>
 
@@ -36,7 +36,6 @@
   </div>
 
   <script>
-    // Загрузка ключа из файла в текстовое поле
     document.getElementById('fileInput').addEventListener('change', async (e) => {
       const file = e.target.files[0];
       if (file) {
@@ -50,6 +49,28 @@
       return Uint8Array.from(atob(padded), c => c.charCodeAt(0));
     }
 
+    // Автоматическая конвертация PKCS#1 (RSA PRIVATE KEY) в PKCS#8 для браузера
+    function pkcs1ToPkcs8(pkcs1Bytes) {
+      const len = pkcs1Bytes.length;
+      const encodeLen = (l) => l < 128 ? [l] : l < 256 ? [0x81, l] : [0x82, (l >> 8) & 0xff, l & 0xff];
+      const octetLen = encodeLen(len);
+      const algId = [0x30, 0x0d, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01, 0x05, 0x00];
+      const version = [0x02, 0x01, 0x00];
+      const innerLen = version.length + algId.length + 1 + octetLen.length + len;
+      const totalLen = encodeLen(innerLen);
+      
+      const res = new Uint8Array(1 + totalLen.length + innerLen);
+      let offset = 0;
+      res[offset++] = 0x30;
+      res.set(totalLen, offset); offset += totalLen.length;
+      res.set(version, offset); offset += version.length;
+      res.set(algId, offset); offset += algId.length;
+      res[offset++] = 0x04;
+      res.set(octetLen, offset); offset += octetLen.length;
+      res.set(pkcs1Bytes, offset);
+      return res;
+    }
+
     async function decryptJWE() {
       const errorDiv = document.getElementById('error');
       const resultPre = document.getElementById('result');
@@ -61,27 +82,28 @@
         const privateKeyPem = document.getElementById('key').value.trim();
 
         if (!jweToken || !privateKeyPem) {
-          throw new Error('Пожалуйста, заполните оба поля: JWE и Private Key.');
+          throw new Error('Заполните оба поля: JWE и Private Key.');
         }
 
         const parts = jweToken.split('.');
         if (parts.length !== 5) {
-          throw new Error('Неверный формат JWE: токен должен состоять из 5 частей, разделённых точками.');
+          throw new Error('Токен JWE должен состоять из 5 частей, разделённых точками.');
         }
 
         const [headerB64, encKeyB64, ivB64, ciphertextB64, tagB64] = parts;
         const header = JSON.parse(new TextDecoder().decode(b64urlToBytes(headerB64)));
-
-        // Определяем хеш для RSA-OAEP
         const hashAlg = header.alg === 'RSA-OAEP' ? 'SHA-1' : 'SHA-256';
 
-        // Очищаем PEM
+        const isPkcs1 = privateKeyPem.includes('BEGIN RSA PRIVATE KEY');
         const pemContents = privateKeyPem
           .replace(/-----BEGIN [A-Z ]+-----/g, '')
           .replace(/-----END [A-Z ]+-----/g, '')
           .replace(/\s+/g, '');
 
-        const keyBytes = Uint8Array.from(atob(pemContents), c => c.charCodeAt(0));
+        let keyBytes = Uint8Array.from(atob(pemContents), c => c.charCodeAt(0));
+        if (isPkcs1) {
+          keyBytes = pkcs1ToPkcs8(keyBytes);
+        }
 
         const rsaKey = await crypto.subtle.importKey(
           'pkcs8',
@@ -91,12 +113,7 @@
           ['decrypt']
         );
 
-        const cekBytes = await crypto.subtle.decrypt(
-          { name: 'RSA-OAEP' },
-          rsaKey,
-          b64urlToBytes(encKeyB64)
-        );
-
+        const cekBytes = await crypto.subtle.decrypt({ name: 'RSA-OAEP' }, rsaKey, b64urlToBytes(encKeyB64));
         const aesKey = await crypto.subtle.importKey('raw', cekBytes, { name: 'AES-GCM' }, false, ['decrypt']);
 
         const cipherBytes = b64urlToBytes(ciphertextB64);
@@ -117,7 +134,6 @@
 
         const decodedText = new TextDecoder().decode(plaintext);
         try {
-          // Если внутри красивый JSON — форматируем его с отступами
           const jsonObj = JSON.parse(decodedText);
           resultPre.textContent = JSON.stringify(jsonObj, null, 2);
         } catch {
@@ -125,7 +141,7 @@
         }
       } catch (err) {
         resultPre.textContent = '';
-        errorDiv.textContent = 'Ошибка: ' + err.message;
+        errorDiv.textContent = 'Ошибка (' + err.name + '): ' + (err.message || 'проверьте соответствие ключа и токена');
       }
     }
   </script>
