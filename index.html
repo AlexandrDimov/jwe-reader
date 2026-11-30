@@ -1,0 +1,133 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Локальный расшифровщик JWE</title>
+  <style>
+    body { font-family: system-ui, sans-serif; max-width: 800px; margin: 40px auto; padding: 0 20px; background: #f8fafc; color: #1e293b; }
+    .card { background: white; padding: 24px; border-radius: 12px; box-shadow: 0 4px 6px -1px rgb(0 0 0 / 0.1); }
+    label { display: block; font-weight: 600; margin-top: 16px; margin-bottom: 6px; }
+    textarea { width: 100%; height: 110px; padding: 10px; border: 1px solid #cbd5e1; border-radius: 8px; font-family: monospace; font-size: 13px; box-sizing: border-box; }
+    button { margin-top: 20px; background: #2563eb; color: white; border: none; padding: 12px 24px; font-size: 16px; font-weight: 600; border-radius: 8px; cursor: pointer; }
+    button:hover { background: #1d4ed8; }
+    pre { background: #0f172a; color: #38bdf8; padding: 16px; border-radius: 8px; overflow-x: auto; white-space: pre-wrap; word-break: break-all; margin-top: 16px; }
+    .error { color: #dc2626; font-weight: 600; margin-top: 16px; }
+    .note { font-size: 13px; color: #64748b; margin-top: 8px; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h2>🔐 Расшифровка JWE (локально в браузере)</h2>
+    <p class="note">Данные никуда не отправляются. Расшифровка происходит прямо на вашем устройстве.</p>
+
+    <label for="jwe">1. Вставьте JWE токен:</label>
+    <textarea id="jwe" placeholder="eyJraWQiOi..."></textarea>
+
+    <label for="key">2. Вставьте Private Key (PEM) или загрузите файл:</label>
+    <input type="file" id="fileInput" style="margin-bottom: 8px;">
+    <textarea id="key" placeholder="-----BEGIN PRIVATE KEY-----&#10;...&#10;-----END PRIVATE KEY-----"></textarea>
+
+    <button onclick="decryptJWE()">Расшифровать</button>
+
+    <div id="error" class="error"></div>
+    <label>Результат:</label>
+    <pre id="result">Здесь появится расшифрованный текст...</pre>
+  </div>
+
+  <script>
+    // Загрузка ключа из файла в текстовое поле
+    document.getElementById('fileInput').addEventListener('change', async (e) => {
+      const file = e.target.files[0];
+      if (file) {
+        document.getElementById('key').value = await file.text();
+      }
+    });
+
+    function b64urlToBytes(str) {
+      const clean = str.trim().replace(/-/g, '+').replace(/_/g, '/');
+      const padded = clean.padEnd(Math.ceil(clean.length / 4) * 4, '=');
+      return Uint8Array.from(atob(padded), c => c.charCodeAt(0));
+    }
+
+    async function decryptJWE() {
+      const errorDiv = document.getElementById('error');
+      const resultPre = document.getElementById('result');
+      errorDiv.textContent = '';
+      resultPre.textContent = 'Расшифровка...';
+
+      try {
+        const jweToken = document.getElementById('jwe').value.trim();
+        const privateKeyPem = document.getElementById('key').value.trim();
+
+        if (!jweToken || !privateKeyPem) {
+          throw new Error('Пожалуйста, заполните оба поля: JWE и Private Key.');
+        }
+
+        const parts = jweToken.split('.');
+        if (parts.length !== 5) {
+          throw new Error('Неверный формат JWE: токен должен состоять из 5 частей, разделённых точками.');
+        }
+
+        const [headerB64, encKeyB64, ivB64, ciphertextB64, tagB64] = parts;
+        const header = JSON.parse(new TextDecoder().decode(b64urlToBytes(headerB64)));
+
+        // Определяем хеш для RSA-OAEP
+        const hashAlg = header.alg === 'RSA-OAEP' ? 'SHA-1' : 'SHA-256';
+
+        // Очищаем PEM
+        const pemContents = privateKeyPem
+          .replace(/-----BEGIN [A-Z ]+-----/g, '')
+          .replace(/-----END [A-Z ]+-----/g, '')
+          .replace(/\s+/g, '');
+
+        const keyBytes = Uint8Array.from(atob(pemContents), c => c.charCodeAt(0));
+
+        const rsaKey = await crypto.subtle.importKey(
+          'pkcs8',
+          keyBytes,
+          { name: 'RSA-OAEP', hash: hashAlg },
+          false,
+          ['decrypt']
+        );
+
+        const cekBytes = await crypto.subtle.decrypt(
+          { name: 'RSA-OAEP' },
+          rsaKey,
+          b64urlToBytes(encKeyB64)
+        );
+
+        const aesKey = await crypto.subtle.importKey('raw', cekBytes, { name: 'AES-GCM' }, false, ['decrypt']);
+
+        const cipherBytes = b64urlToBytes(ciphertextB64);
+        const tagBytes = b64urlToBytes(tagB64);
+        const fullCipher = new Uint8Array(cipherBytes.length + tagBytes.length);
+        fullCipher.set(cipherBytes);
+        fullCipher.set(tagBytes, cipherBytes.length);
+
+        const plaintext = await crypto.subtle.decrypt(
+          {
+            name: 'AES-GCM',
+            iv: b64urlToBytes(ivB64),
+            additionalData: new TextEncoder().encode(headerB64)
+          },
+          aesKey,
+          fullCipher
+        );
+
+        const decodedText = new TextDecoder().decode(plaintext);
+        try {
+          // Если внутри красивый JSON — форматируем его с отступами
+          const jsonObj = JSON.parse(decodedText);
+          resultPre.textContent = JSON.stringify(jsonObj, null, 2);
+        } catch {
+          resultPre.textContent = decodedText;
+        }
+      } catch (err) {
+        resultPre.textContent = '';
+        errorDiv.textContent = 'Ошибка: ' + err.message;
+      }
+    }
+  </script>
+</body>
+</html>
